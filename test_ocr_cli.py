@@ -26,8 +26,11 @@ def create_pdf(path, page_count=1):
         pdf.save(str(path))
 
 
-class FakeResult:
+class FakeResult(dict):
     markdown = {"markdown_texts": "content", "page_continuation_flags": (True, True)}
+
+    def __init__(self):
+        super().__init__(parsing_res_list=[], model_settings={"markdown_ignore_labels": []})
 
 
 class FakePipeline:
@@ -98,6 +101,45 @@ class OutputPathTests(unittest.TestCase):
                 ocr_cli.main()
             markdown = pdf.with_suffix(".ocr.md").read_text(encoding="utf-8")
             self.assertEqual(markdown, "\n\nFirst part continues here.\n\nNext paragraph.")
+
+    def test_ignored_headers_and_page_numbers_do_not_break_continuations(self):
+        def block(label, text, start, end):
+            item = LayoutBlock(label, [20, 10, 100, 30], text)
+            item.seg_start_coordinate = start
+            item.seg_end_coordinate = end
+            return item
+
+        settings = {
+            "markdown_ignore_labels": ["header", "number"],
+            "use_table_recognition": True,
+            "use_formula_recognition": True,
+            "use_chart_recognition": False,
+            "use_seal_recognition": False,
+        }
+        def result(blocks):
+            return LayoutParsingResultV2({
+                "doc_preprocessor_res": {"output_img": np.zeros((40, 120, 3))},
+                "model_settings": settings,
+                "parsing_res_list": blocks,
+                "page_index": 0,
+                "input_path": "test.pdf",
+                "imgs_in_doc": [],
+            })
+
+        first = result([
+            block("text", "First part", 20, 100),
+            block("number", "1", 30, 80),
+        ])
+        second = result([
+            block("header", "Running header", 30, 80),
+            block("text", "continues here.", 20, 100),
+        ])
+        self.assertEqual(first.markdown["page_continuation_flags"][1], True)
+        self.assertEqual(second.markdown["page_continuation_flags"][0], True)
+
+        pages = [ocr_cli.page_markdown(first), ocr_cli.page_markdown(second)]
+        markdown = FakePipeline().concatenate_markdown_pages(pages)["markdown_texts"]
+        self.assertEqual(markdown, "\n\nFirst part continues here.")
 
     def test_include_flags_only_enable_requested_labels(self):
         class CapturingPipeline(FakePipeline):

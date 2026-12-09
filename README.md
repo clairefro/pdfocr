@@ -35,7 +35,8 @@ updated after each batch. Press Ctrl+C to pause after the current batch, then
 use `--resume` with the same PDF. Saved output and include options are restored
 automatically. An interrupted batch may be processed again; a changed PDF or
 changed OCR dependencies cannot be resumed. The partial file and checkpoint are
-removed after successful completion.
+removed after successful completion. Pages saved by older checkpoints retain
+their original page-continuation flags.
 
 To include content omitted by default, use `--include-headers`,
 `--include-footers`, `--include-footnotes`, `--include-page-numbers`, or

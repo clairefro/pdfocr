@@ -85,6 +85,19 @@ def combined_text(pipeline, pages):
     return pipeline.concatenate_markdown_pages(pages)["markdown_texts"]
 
 
+def page_markdown(result):
+    ignored = result["model_settings"]["markdown_ignore_labels"]
+    # PaddleOCR otherwise uses ignored headers and footers in continuation flags.
+    result["parsing_res_list"] = [
+        block for block in result["parsing_res_list"] if block.label not in ignored
+    ]
+    markdown = result.markdown
+    return {
+        "markdown_texts": markdown["markdown_texts"],
+        "page_continuation_flags": markdown["page_continuation_flags"],
+    }
+
+
 def finish_job(state, state_path):
     if state["status"] == "finalizing":
         temp_path = Path(state["final_temp"])
@@ -216,6 +229,7 @@ def main():
                 config["markdown_ignore_labels"] = ignored_labels
                 state = {
                     "schema_version": 1,
+                    "continuation_version": 1,
                     "status": "running",
                     "pdf_path": str(pdf_path),
                     "pdf_hash": file_hash(pdf_path),
@@ -240,6 +254,11 @@ def main():
             return
         if state["status"] != "running":
             raise RuntimeError(f"Unknown checkpoint status: {state['status']}")
+        if args.resume and state.get("continuation_version") != 1 and state["pages"]:
+            print(
+                "Warning: previously processed pages retain older page-continuation flags.",
+                file=sys.stderr,
+            )
         if state["versions"] != dependency_versions():
             parser.error("OCR or PDF dependency versions differ from the saved job")
         config = load_pipeline_config("PP-StructureV3")
@@ -287,11 +306,7 @@ def main():
                                 batch.save(str(batch_path))
                             batch_pages = []
                             for res in pipeline.predict_iter(str(batch_path)):
-                                markdown = res.markdown
-                                batch_pages.append({
-                                    "markdown_texts": markdown["markdown_texts"],
-                                    "page_continuation_flags": markdown["page_continuation_flags"],
-                                })
+                                batch_pages.append(page_markdown(res))
                             if len(batch_pages) != end - start:
                                 raise RuntimeError(
                                     f"OCR returned {len(batch_pages)} pages for a {end - start}-page batch"
