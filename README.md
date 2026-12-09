@@ -22,16 +22,24 @@ Add `~/.local/bin` to your `PATH` if needed. Then run:
 ```sh
 pdfocr "/path/to/document.pdf"
 pdfocr "/path/to/document.pdf" -o "/path/to/output.md"
+pdfocr "/path/to/document.pdf" --resume
 pdfocr --help
 ```
 
-By default, output is saved next to the PDF. Existing files are preserved by
-adding `-1`, `-2`, and so on to the output filename. The first run may download
-models. Images are omitted from the Markdown.
+By default, output is saved next to the PDF as `document.ocr.md`. Existing files
+are preserved by adding `-1`, `-2`, and so on. The first run may download models.
+Images are omitted from the Markdown.
+
+The readable `document.ocr.partial.md` and `document.ocr-state/` checkpoint are
+updated after each batch. Press Ctrl+C to pause after the current batch, then
+use `--resume` with the same PDF. Saved output and include options are restored
+automatically. An interrupted batch may be processed again; a changed PDF or
+changed OCR dependencies cannot be resumed. The partial file and checkpoint are
+removed after successful completion.
 
 To include content omitted by default, use `--include-headers`,
 `--include-footers`, `--include-footnotes`, `--include-page-numbers`, or
 `--include-asides`. Header and footer images are still omitted.
 
 Git ignores the virtual environment, Python caches, and default OCR output and
-checkpoint files. Custom output paths and PDFs are not ignored automatically.
+checkpoint names. PDFs and output with other names are not ignored.

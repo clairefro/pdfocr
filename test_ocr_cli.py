@@ -1,5 +1,8 @@
 import contextlib
 import io
+import json
+import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -7,11 +10,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pypdfium2 as pdfium
 from paddlex.inference.pipelines.layout_parsing.layout_objects import LayoutBlock
 from paddlex.inference.pipelines.layout_parsing.pipeline_v2 import _LayoutParsingPipelineV2
 from paddlex.inference.pipelines.layout_parsing.result_v2 import LayoutParsingResultV2
 
 import ocr_cli
+
+
+def create_pdf(path, page_count=1):
+    with pdfium.PdfDocument.new() as pdf:
+        for index in range(page_count):
+            page = pdf.new_page(width=100 + index, height=150)
+            page.close()
+        pdf.save(str(path))
 
 
 class FakeResult:
@@ -40,23 +52,23 @@ class OutputPathTests(unittest.TestCase):
     def test_default_output_does_not_overwrite_existing_files(self):
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / "document.pdf"
-            pdf.touch()
-            original = pdf.with_suffix(".md")
+            create_pdf(pdf)
+            original = pdf.with_suffix(".ocr.md")
             original.write_text("original", encoding="utf-8")
-            (pdf.parent / "document-1.md").write_text("previous", encoding="utf-8")
+            (pdf.parent / "document.ocr-1.md").write_text("previous", encoding="utf-8")
 
             output = self.run_ocr(pdf)
 
             self.assertEqual(original.read_text(encoding="utf-8"), "original")
-            self.assertEqual((pdf.parent / "document-1.md").read_text(encoding="utf-8"), "previous")
-            result = pdf.parent / "document-2.md"
+            self.assertEqual((pdf.parent / "document.ocr-1.md").read_text(encoding="utf-8"), "previous")
+            result = pdf.parent / "document.ocr-2.md"
             self.assertEqual(result.read_text(encoding="utf-8"), "\n\ncontent")
             self.assertIn(str(result), output)
 
     def test_explicit_output_and_collision(self):
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / "document.pdf"
-            pdf.touch()
+            create_pdf(pdf)
             requested = pdf.parent / "custom.txt"
 
             self.run_ocr(pdf, "-o", requested)
@@ -79,12 +91,12 @@ class OutputPathTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / "document.pdf"
-            pdf.touch()
+            create_pdf(pdf, 3)
             with patch.object(ocr_cli, "PPStructureV3", MultiPagePipeline), \
                  patch.object(sys, "argv", ["pdfocr", str(pdf)]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 ocr_cli.main()
-            markdown = pdf.with_suffix(".md").read_text(encoding="utf-8")
+            markdown = pdf.with_suffix(".ocr.md").read_text(encoding="utf-8")
             self.assertEqual(markdown, "\n\nFirst part continues here.\n\nNext paragraph.")
 
     def test_include_flags_only_enable_requested_labels(self):
@@ -103,7 +115,7 @@ class OutputPathTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / "document.pdf"
-            pdf.touch()
+            create_pdf(pdf)
             for flag, included_label in labels.items():
                 with self.subTest(flag=flag), \
                      patch.object(ocr_cli, "PPStructureV3", CapturingPipeline), \
@@ -142,26 +154,179 @@ class OutputPathTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / "document.pdf"
-            pdf.touch()
+            create_pdf(pdf)
             with patch.object(ocr_cli, "PPStructureV3", LayoutPipeline), \
                  patch.object(sys, "argv", ["pdfocr", str(pdf)]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 ocr_cli.main()
-            markdown = pdf.with_suffix(".md").read_text(encoding="utf-8")
+            markdown = pdf.with_suffix(".ocr.md").read_text(encoding="utf-8")
             self.assertIn("Readable text", markdown)
             self.assertIn("Cell", markdown)
             self.assertNotIn("Ignored header", markdown)
             self.assertNotIn("<img", markdown)
             self.assertNotIn("![](", markdown)
-            self.assertEqual(sorted(path.name for path in pdf.parent.iterdir()), ["document.md", "document.pdf"])
+            self.assertEqual(sorted(path.name for path in pdf.parent.iterdir()), ["document.ocr.md", "document.pdf"])
 
             with patch.object(ocr_cli, "PPStructureV3", LayoutPipeline), \
                  patch.object(sys, "argv", ["pdfocr", str(pdf), "--include-headers"]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 ocr_cli.main()
-            included = (pdf.parent / "document-1.md").read_text(encoding="utf-8")
+            included = (pdf.parent / "document.ocr-1.md").read_text(encoding="utf-8")
             self.assertIn("Ignored header", included)
             self.assertNotIn("<img", included)
+
+    def test_pause_resume_preserves_batch_and_concatenates(self):
+        batches = []
+
+        class PausingPipeline(FakePipeline):
+            def predict_iter(self, path):
+                with pdfium.PdfDocument(path) as batch:
+                    widths = [int(batch[index].get_width()) for index in range(len(batch))]
+                batches.append(widths)
+                for width in widths:
+                    result = FakeResult()
+                    result.markdown = {
+                        "markdown_texts": f"page{width}",
+                        "page_continuation_flags": (width == 100, width == 102),
+                    }
+                    yield result
+                if len(batches) == 1:
+                    os.kill(os.getpid(), signal.SIGINT)
+
+        load_config = ocr_cli.load_pipeline_config
+
+        def small_batches(name):
+            config = load_config(name)
+            config["batch_size"] = 2
+            return config
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "document.pdf"
+            create_pdf(pdf, 3)
+            custom_output = pdf.parent / "result.md"
+            with patch.object(ocr_cli, "PPStructureV3", PausingPipeline), \
+                 patch.object(ocr_cli, "load_pipeline_config", small_batches), \
+                 patch.object(sys, "argv", ["pdfocr", str(pdf), "-o", str(custom_output), "--include-footnotes"]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                ocr_cli.main()
+            partial = pdf.parent / "document.ocr.partial.md"
+            state_path = pdf.parent / "document.ocr-state" / "state.json"
+            self.assertEqual(partial.read_text(encoding="utf-8"), "\n\npage100 page101")
+            self.assertEqual(len(json.loads(state_path.read_text(encoding="utf-8"))["pages"]), 2)
+            self.assertFalse(custom_output.exists())
+
+            with patch.object(ocr_cli, "PPStructureV3", PausingPipeline), \
+                 patch.object(ocr_cli, "load_pipeline_config", small_batches), \
+                 patch.object(sys, "argv", ["pdfocr", str(pdf), "--resume"]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                ocr_cli.main()
+            self.assertEqual(batches, [[100, 101], [102]])
+            self.assertEqual(custom_output.read_text(encoding="utf-8"), "\n\npage100 page101 page102")
+            self.assertFalse(partial.exists())
+            self.assertFalse(state_path.exists())
+
+    def test_resume_rejects_changed_pdf(self):
+        class PausingPipeline(FakePipeline):
+            def predict_iter(self, path):
+                yield FakeResult()
+                os.kill(os.getpid(), signal.SIGINT)
+
+        load_config = ocr_cli.load_pipeline_config
+
+        def small_batches(name):
+            config = load_config(name)
+            config["batch_size"] = 1
+            return config
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "document.pdf"
+            create_pdf(pdf, 2)
+            with patch.object(ocr_cli, "PPStructureV3", PausingPipeline), \
+                 patch.object(ocr_cli, "load_pipeline_config", small_batches), \
+                 patch.object(sys, "argv", ["pdfocr", str(pdf)]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                ocr_cli.main()
+            create_pdf(pdf, 3)
+            with patch.object(sys, "argv", ["pdfocr", str(pdf), "--resume"]), \
+                 contextlib.redirect_stderr(io.StringIO()) as errors, \
+                 self.assertRaises(SystemExit):
+                ocr_cli.main()
+            self.assertIn("PDF has changed", errors.getvalue())
+            self.assertTrue((pdf.parent / "document.ocr-state" / "state.json").exists())
+
+    def test_batch_failure_keeps_checkpoint_for_resume(self):
+        batches = []
+
+        class FailingPipeline(FakePipeline):
+            def predict_iter(self, path):
+                with pdfium.PdfDocument(path) as batch:
+                    width = int(batch[0].get_width())
+                batches.append(width)
+                if width == 101 and batches.count(width) == 1:
+                    raise RuntimeError("Simulated OCR failure")
+                result = FakeResult()
+                result.markdown = {
+                    "markdown_texts": f"page{width}",
+                    "page_continuation_flags": (True, True),
+                }
+                yield result
+
+        load_config = ocr_cli.load_pipeline_config
+
+        def small_batches(name):
+            config = load_config(name)
+            config["batch_size"] = 1
+            return config
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "document.pdf"
+            create_pdf(pdf, 2)
+            with patch.object(ocr_cli, "PPStructureV3", FailingPipeline), \
+                 patch.object(ocr_cli, "load_pipeline_config", small_batches), \
+                 patch.object(sys, "argv", ["pdfocr", str(pdf)]), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaisesRegex(RuntimeError, "Simulated OCR failure"):
+                ocr_cli.main()
+            partial = pdf.parent / "document.ocr.partial.md"
+            self.assertEqual(partial.read_text(encoding="utf-8"), "\n\npage100")
+
+            with patch.object(ocr_cli, "PPStructureV3", FailingPipeline), \
+                 patch.object(ocr_cli, "load_pipeline_config", small_batches), \
+                 patch.object(sys, "argv", ["pdfocr", str(pdf), "--resume"]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                ocr_cli.main()
+            self.assertEqual(batches, [100, 101, 101])
+            self.assertEqual(pdf.with_suffix(".ocr.md").read_text(encoding="utf-8"), "\n\npage100\n\npage101")
+
+    def test_resume_recovers_output_linked_before_checkpoint_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "document.ocr-state"
+            state_dir.mkdir()
+            state_path = state_dir / "state.json"
+            partial = root / "document.ocr.partial.md"
+            partial.write_text("draft", encoding="utf-8")
+            staged = root / ".staged"
+            staged.write_text("complete", encoding="utf-8")
+            output = root / "document.ocr.md"
+            state = {
+                "status": "finalizing",
+                "output_path": str(output),
+                "partial_path": str(partial),
+                "final_temp": str(staged),
+                "final_candidate": str(output),
+                "final_increment": 0,
+            }
+            ocr_cli.save_state(state_path, state)
+            with patch.object(ocr_cli, "save_state", side_effect=OSError("interrupted")), \
+                 self.assertRaisesRegex(OSError, "interrupted"):
+                ocr_cli.finish_job(state, state_path)
+            self.assertTrue(os.path.samefile(output, staged))
+
+            recovered = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(ocr_cli.finish_job(recovered, state_path), output)
+            self.assertEqual(output.read_text(encoding="utf-8"), "complete")
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["document.ocr.md"])
 
 
 if __name__ == "__main__":
